@@ -91,6 +91,12 @@ def app_mod(monkeypatch):
         def __setattr__(self, name, value):
             self._ns[name] = value
 
+        def __delattr__(self, name):
+            try:
+                del self._ns[name]
+            except KeyError:
+                raise AttributeError(name) from None
+
     return Mod(ns)
 
 
