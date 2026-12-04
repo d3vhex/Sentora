@@ -58,7 +58,9 @@ PLAINTEXT_AGENTS: set[str] = set()
 
 DB_HOST = os.getenv('DB_HOST', '127.0.0.1')
 DB_USER = os.getenv('DB_USER', 'root')
-DB_PASSWORD = os.getenv('DB_PASSWORD', 'my-secret-pw')
+DB_PASSWORD = os.getenv('DB_PASSWORD')
+if not DB_PASSWORD:
+    raise RuntimeError("DB_PASSWORD must be set in environment. Refusing to start with default password.")
 DB_PORT = int(os.getenv('DB_PORT', '3306'))
 
 #: Tables that hold the *current* state of a host rather than a history of
@@ -191,35 +193,51 @@ def _quote_identifier(name: str) -> str:
     return f"`{name}`"
 
 def create_agent_db_if_not_exists(agent: str) -> str:
-    """Create agent database if it doesn't exist, after verifying agent is enrolled."""
+    """Create agent database if it doesn't exist, after verifying agent is enrolled.
+
+    This function MUST verify the agent against userdb.agent_identities before
+    creating any database. If userdb is not accessible, the connection is
+    rejected rather than proceeding fail-open. An ingest server that accepts
+    telemetry from unknown agents is worse than one that drops it.
+    """
     # Verify agent is a known enrolled agent before creating database
-    try:
-        conn = mysql.connector.connect(
-            host=DB_HOST,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            port=DB_PORT,
-            database="userdb"
-        )
-        cursor = conn.cursor()
+    verified = False
+    for attempt in range(30):  # ~30s total, covers first-boot race
         try:
-            cursor.execute(
-                "SELECT 1 FROM agent_identities WHERE agent_name=%s AND revoked_at IS NULL",
-                (agent,)
+            conn = mysql.connector.connect(
+                host=DB_HOST,
+                user=DB_USER,
+                password=DB_PASSWORD,
+                port=DB_PORT,
+                database="userdb",
+                connection_timeout=5,
             )
-            if not cursor.fetchone():
-                raise ValueError(f"Unknown or revoked agent: {agent}")
-        finally:
-            cursor.close()
-            conn.close()
-    except mysql.connector.Error:
-        # If userdb is not accessible, allow creation (first boot race)
-        pass
-    except ValueError:
-        raise
-    except Exception:
-        # Other errors (e.g., userdb doesn't exist yet on first boot) - allow
-        pass
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "SELECT 1 FROM agent_identities WHERE agent_name=%s AND revoked_at IS NULL",
+                    (agent,)
+                )
+                if cursor.fetchone():
+                    verified = True
+                else:
+                    raise ValueError(f"Unknown or revoked agent: {agent}")
+            finally:
+                cursor.close()
+                conn.close()
+            if verified:
+                break
+        except mysql.connector.Error as e:
+            # userdb not ready yet (first boot), wait and retry
+            if attempt == 29:
+                raise RuntimeError(f"userdb not available after 30s: {e}")
+            time.sleep(1)
+            continue
+        except ValueError:
+            raise
+
+    if not verified:
+        raise RuntimeError(f"Agent verification failed for {agent}")
 
     db_name = _sanitize_db_name(agent)
     conn = mysql.connector.connect(

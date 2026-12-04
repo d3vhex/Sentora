@@ -607,6 +607,8 @@ cd frontend && npx tsc --noEmit && npm run build && cd ..
 python scripts/api_smoke_test.py
 ```
 
+> **Test suite**: ~2,700 tests collected (2,600+ pass without live stack; 5 test files require `ldap3`/`pydantic`/`pytest-asyncio` extras and fail collection in minimal env). CI runs full suite with all dependencies on Python 3.10/3.11/3.12.
+
 3. New endpoints must be wrapped in `@require_permission(...)`. The boot log
    prints the tally; if it reports `0 permission-gated`, something is wrong
    with the wiring, not with your route.
