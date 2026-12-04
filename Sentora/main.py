@@ -15,6 +15,8 @@ import requests
 import sys
 import platform
 import re
+import hmac
+import hashlib
 from datetime import datetime, timedelta
 import ipaddress
 
@@ -764,10 +766,31 @@ def send_table(table: str):
     data_bytes = json.dumps([dict(r) for r in rows], default=str).encode()
     fsize = len(data_bytes)
 
+    # Build frame for HMAC (same as server: agent_name + ip + os_info + fname + fsize + data)
+    agent_bytes = AGENT_NAME.encode('utf-8')
+    ip_bytes = public_ip.encode('utf-8')
+    os_bytes = OS_INFO.encode('utf-8')
+    fname_bytes = fname.encode()
+    frame_parts = [
+        struct.pack('!I', len(agent_bytes)), agent_bytes,
+        struct.pack('!I', len(ip_bytes)), ip_bytes,
+        struct.pack('!I', len(os_bytes)), os_bytes,
+        struct.pack('!I', len(fname_bytes)), fname_bytes,
+        struct.pack('!Q', len(data_bytes)), data_bytes,
+    ]
+    frame = b''.join(frame_parts)
+
+    # Compute HMAC-SHA256 using agent key (AGENT_SHARED_SECRET is 64 hex chars = 32 bytes)
+    try:
+        agent_key_bytes = bytes.fromhex(AGENT_SHARED_SECRET)
+    except Exception:
+        # Fallback for old format or missing key
+        agent_key_bytes = AGENT_SHARED_SECRET.encode('utf-8')
+    hmac_digest = hmac.new(agent_key_bytes, frame, hashlib.sha256).digest()
+
     try:
         with _ingest_socket() as s:
 
-            agent_bytes = AGENT_NAME.encode('utf-8')
             s.sendall(struct.pack('!I', len(agent_bytes)))
             s.sendall(agent_bytes)
 
@@ -783,8 +806,11 @@ def send_table(table: str):
             s.sendall(struct.pack('!I', len(fname_bytes)))
             s.sendall(fname_bytes)
 
-            s.sendall(struct.pack('!Q', fsize))
+            s.sendall(struct.pack('!Q', len(data_bytes)))
             s.sendall(data_bytes)
+
+            # Send HMAC (32 bytes for SHA256)
+            s.sendall(hmac_digest)
 
             # Read before the socket closes. This used to mark rows sent the
             # moment `sendall` returned, which only ever meant the bytes

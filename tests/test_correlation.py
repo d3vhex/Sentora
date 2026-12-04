@@ -561,7 +561,8 @@ def test_correlation_findings_are_published_to_the_ai_queue():
     server = (pathlib.Path(__file__).resolve().parent.parent
               / "server.py").read_text(encoding="utf-8")
     assert "for _alert in correlate_across_hosts(" in server
-    assert 'publish_to_ai_queue(agent, "events_alert", _alert)' in server
+    # Now in async insert_data -> _spawn(publish_to_ai_queue(a, t, item))
+    assert 'publish_to_ai_queue(a, t, item)' in server
 
 
 def test_a_correlation_finding_surfaces_without_the_model_agreeing():

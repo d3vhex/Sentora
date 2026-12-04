@@ -7,6 +7,7 @@ import os
 import mysql.connector
 import json
 import hashlib
+import hmac
 import re
 import time
 from datetime import datetime
@@ -32,6 +33,9 @@ MAX_IP_LEN = 64
 MAX_OS_INFO_LEN = 4096
 MAX_FILENAME_LEN = 256
 MAX_BATCH_SIZE = 16 * 1024 * 1024  # 16 MB max batch
+
+# HMAC-SHA256 produces 32 bytes
+HMAC_LEN = 32
 
 # Telemetry over TLS, on a second port beside the plaintext one.
 #
@@ -191,6 +195,49 @@ def _quote_identifier(name: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_]+", name):
         raise ValueError(f"Invalid identifier: {name!r}")
     return f"`{name}`"
+
+
+def _get_agent_key(agent_name: str) -> bytes | None:
+    """Fetch the agent_key for an agent from userdb, or None if unknown/revoked."""
+    try:
+        conn = mysql.connector.connect(
+            host=DB_HOST,
+            user=DB_USER,
+            password=DB_PASSWORD,
+            port=DB_PORT,
+            database="userdb",
+            connection_timeout=5,
+        )
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT agent_key FROM agent_identities "
+                "WHERE agent_name=%s AND revoked_at IS NULL",
+                (agent_name,)
+            )
+            row = cursor.fetchone()
+            if row:
+                # agent_key is 64 hex chars = 32 bytes
+                return bytes.fromhex(row[0])
+            return None
+        finally:
+            cursor.close()
+            conn.close()
+    except mysql.connector.Error:
+        return None
+
+
+def _verify_hmac(agent_name: str, frame: bytes, received_hmac: bytes) -> bool:
+    """Verify HMAC-SHA256 of frame using agent's key.
+
+    Returns True if valid, False if invalid or agent unknown.
+    """
+    key = _get_agent_key(agent_name)
+    if key is None:
+        return False
+    expected = hmac.new(key, frame, hashlib.sha256).digest()
+    return hmac.compare_digest(expected, received_hmac)
+
 
 def create_agent_db_if_not_exists(agent: str) -> str:
     """Create agent database if it doesn't exist, after verifying agent is enrolled.
@@ -1054,23 +1101,17 @@ def _ingest_epoch(cursor) -> str:
         return ""
 
 
-async def insert_data(agent: str, table: str, data: list, public_ip: str = None, os_info: str = None,
-                      reported_ip: str = None) -> dict:
-    """Store a batch and report what actually happened to it.
+def _insert_data_sync(agent: str, table: str, data: list, public_ip: str = None,
+                      os_info: str = None, reported_ip: str = None) -> dict:
+    """Synchronous DB insert logic. Returns receipt data and items for async publishing.
 
-    The return value is the point. This used to return None and swallow every
-    insertion failure into a debug line, which was fine for a caller that
-    ignored it - and the caller ignored it because the wire protocol had no
-    way to say anything back. The agent therefore marked rows sent the moment
-    `sendall` returned, and a server that accepted a batch and stored none of
-    it was indistinguishable from one that stored all of it.
-
-    That is not hypothetical: four tables were permanently empty for days
-    while the agent logged "sent (50 rows)" every cycle, because the column
-    was too narrow for the ciphertext and every INSERT raised 1406 into this
-    `except`.
-
-    So: a receipt, and an `error` that survives to the other end.
+    This runs in a thread pool to avoid blocking the event loop.
+    Returns a dict with:
+    - receipt: the receipt dict to send to agent
+    - ai_alerts: list of (agent, table, item) for correlation alerts
+    - ai_items: list of (agent, table, item) for AI publishing
+    - index_items: list of (agent, table, item) for OpenSearch indexing
+    - triage_items: list of (agent, table, item, ai_fp) for new triage items
     """
     db_name = create_agent_db_if_not_exists(agent)
     create_tables_if_not_exist(db_name)
@@ -1098,6 +1139,12 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
         rejected = 0
         first_error = None
 
+        # Items to be published asynchronously after DB commit
+        ai_alerts = []      # correlation alerts
+        ai_items = []       # items for AI publishing
+        index_items = []    # items for OpenSearch indexing
+        triage_items = []   # new items for AI triage
+
         for item in data:
             item = dict(item)
             item.pop("id", None)
@@ -1110,9 +1157,6 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
                     (table, fp)
                 )
                 if cursor.rowcount == 0:
-                    # Already held. Counted as accepted rather than stored:
-                    # the agent must not resend it, and reporting it as
-                    # stored would make dedup look like data loss.
                     duplicates += 1
                     continue
 
@@ -1129,16 +1173,6 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
             values = ', '.join(['%s'] * len(item))
             sql = f"INSERT INTO `{table}` ({keys}) VALUES ({values})"
             if table in SNAPSHOT_TABLES:
-                # Last write wins, which is what "snapshot" means.
-                #
-                # The agent appends a row per entity per collection cycle and
-                # ships them in batches of fifty, so one batch routinely
-                # carries the same container or disk from several cycles. The
-                # server's DELETE clears the previous picture but not the
-                # repeats inside the batch itself, and `docker_containers` has
-                # UNIQUE(container_id) - so the second copy raised 1062, the
-                # whole batch rolled back, and the table stayed empty while
-                # the agent logged "docker_containers sent (8 rows)".
                 updates = ', '.join(f"{qk}=VALUES({qk})" for qk in quoted_keys)
                 sql += f" ON DUPLICATE KEY UPDATE {updates}"
 
@@ -1146,28 +1180,10 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
                 cursor.execute(sql, list(item.values()))
                 stored += 1
             except Exception as row_error:
-                # Per row, because one unstorable row used to take the other
-                # forty-nine with it. A batch is not a transaction as far as
-                # the fleet is concerned: it is fifty independent facts, and
-                # losing all of them because one is malformed is the worst
-                # available outcome.
                 rejected += 1
                 if first_error is None:
                     first_error = f"{type(row_error).__name__}: {row_error}"
 
-                # Take the fingerprint back out.
-                #
-                # It was written a few lines above, before the row it stands
-                # for existed. While a failure rolled the whole batch back
-                # that was harmless - the fingerprint went with it. Now that a
-                # batch commits despite a rejected row, leaving it behind
-                # marks the row as already-seen for ever: it is skipped as a
-                # duplicate on every future attempt, so it can never be stored
-                # even once the reason it failed is fixed.
-                #
-                # `registry_logs` showed exactly this - three fingerprints
-                # held against a table that did not exist, for three rows that
-                # would have stayed unstorable after the table was created.
                 if table in DEDUP_TABLES:
                     try:
                         cursor.execute(
@@ -1179,79 +1195,104 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
                               f"{cleanup_error}", flush=True)
                 continue
 
+            # Collect correlation alerts
             for _alert in correlate_across_hosts(agent, table, item, cursor):
-                _spawn(publish_to_ai_queue(agent, "events_alert", _alert),
-                       label=f"ai-publish {agent}/correlation")
+                ai_alerts.append((agent, "events_alert", _alert))
 
+            # Collect triage/ai items
             if table in {"siem_events", "events_alert"}:
-                # Gate 1 — severity floor. Cheap, and happens before anything
-                # touches the dedup table.
                 send, why = triage.passes_severity(item)
                 if not send:
-                    # Recorded in the agent's database, not a module counter:
-                    # this process is not the one that serves the stats
-                    # endpoint, so an in-memory tally would always read zero
-                    # there — an answer-shaped number measuring nothing.
                     triage.record_drop(cursor, item.get("severity") or item.get("level") or "UNKNOWN")
                     if debug:
                         print(f"[Triage] skipped {agent}/{table}: {why}")
                 else:
-                    # Gate 2 — deduplication, counted in the database so it
-                    # survives restarts and is shared across Sanic workers.
                     ai_fp = compute_ai_fingerprint(table, item)
                     try:
                         cursor.execute(triage.DEDUP_DDL)
                         is_new, seen = triage.record_occurrence(cursor, table, ai_fp)
                     except Exception as dedup_err:
-                        # Fail open: a broken counter must not stop analysis.
                         if debug:
                             print(f"[Triage] dedup unavailable ({dedup_err}), analysing anyway")
                         is_new, seen = True, 1
 
                     if is_new:
-                        # This is the whole AI pipeline's entry point. The task
-                        # was previously assigned to a local that went out of
-                        # scope immediately, leaving only asyncio's weak
-                        # reference — so an event could be dropped before it
-                        # ever reached the queue, while the log line below
-                        # claimed it had been sent.
                         item["_ai_fingerprint"] = ai_fp
-                        _spawn(publish_to_ai_queue(agent, table, item),
-                               label=f"ai-publish {agent}/{table}")
+                        triage_items.append((agent, table, item))
                     elif debug:
                         print(f"[Triage] duplicate {agent}/{table} (x{seen}), "
                               f"attached to the existing verdict")
 
-            _spawn(os_utils.index_log(agent, table, item),
-                   label=f"index {agent}/{table}")
+            # Collect for OpenSearch indexing
+            index_items.append((agent, table, item))
 
         conn.commit()
         if rejected:
-            # Reported, not hidden behind a successful-looking receipt. The
-            # agent does not retry these - a row the server cannot store will
-            # not become storable on the next attempt - so this line is the
-            # only trace they ever leave.
             print(f"[!] {agent}/{table}: stored {stored}, rejected {rejected} "
                   f"({first_error})", flush=True)
-        return {"stored": stored, "duplicates": duplicates,
-                "rejected": rejected, "error": None,
-                "epoch": _ingest_epoch(cursor)}
+        epoch = _ingest_epoch(cursor)
+        return {
+            "receipt": {"stored": stored, "duplicates": duplicates,
+                        "rejected": rejected, "error": None, "epoch": epoch},
+            "ai_alerts": ai_alerts,
+            "ai_items": ai_items,
+            "index_items": index_items,
+            "triage_items": triage_items,
+        }
     except Exception as e:
-        # Printed unconditionally, not behind `debug`. A batch that fails to
-        # store is the single most important thing this process can say, and
-        # it spent that failure inside an `if debug` that is off in
-        # production.
         print(f"[!] {agent}/{table}: data insertion failed: "
               f"{type(e).__name__}: {e}", flush=True)
         try:
             conn.rollback()
         except Exception:
             pass
-        return {"stored": 0, "duplicates": 0, "rejected": 0,
-                "error": f"{type(e).__name__}: {e}"}
+        return {"receipt": {"stored": 0, "duplicates": 0, "rejected": 0,
+                "error": f"{type(e).__name__}: {e}"}}
     finally:
         cursor.close()
         conn.close()
+
+
+async def insert_data(agent: str, table: str, data: list, public_ip: str = None, os_info: str = None,
+                      reported_ip: str = None) -> dict:
+    """Store a batch and report what actually happened to it.
+
+    The return value is the point. This used to return None and swallow every
+    insertion failure into a debug line, which was fine for a caller that
+    ignored it - and the caller ignored it because the wire protocol had no
+    way to say anything back. The agent therefore marked rows sent the moment
+    `sendall` returned, and a server that accepted a batch and stored none of
+    it was indistinguishable from one that stored all of it.
+
+    That is not hypothetical: four tables were permanently empty for days
+    while the agent logged "sent (50 rows)" every cycle, because the column
+    was too narrow for the ciphertext and every INSERT raised 1406 into this
+    `except`.
+
+    So: a receipt, and an `error` that survives to the other end.
+    """
+    # Run synchronous DB logic in thread pool to avoid blocking event loop
+    result = await asyncio.to_thread(
+        _insert_data_sync, agent, table, data, public_ip, os_info, reported_ip
+    )
+
+    receipt = result.get("receipt", {"stored": 0, "error": "sync insert failed"})
+
+    # Perform async publishing after DB commit
+    if "error" not in receipt:
+        # Correlation alerts
+        for a, t, item in result.get("ai_alerts", []):
+            _spawn(publish_to_ai_queue(a, t, item), label=f"ai-publish {a}/correlation")
+
+        # AI triage items
+        for a, t, item in result.get("triage_items", []):
+            _spawn(publish_to_ai_queue(a, t, item), label=f"ai-publish {a}/{t}")
+
+        # OpenSearch indexing
+        for a, t, item in result.get("index_items", []):
+            _spawn(os_utils.index_log(a, t, item), label=f"index {a}/{t}")
+
+    return receipt
 
 
 async def recv_all(reader, length, max_len: int | None = None):
@@ -1382,9 +1423,15 @@ async def handle_client(reader, writer, encrypted: bool = True):
     an operator can see.
     """
     try:
+        # Accumulate frame bytes for HMAC verification
+        frame_parts = []
+
         raw_len = await recv_all(reader, 4)
+        frame_parts.append(raw_len)
         (agent_name_len,) = struct.unpack('!I', raw_len)
-        agent_name = (await recv_all(reader, agent_name_len, MAX_AGENT_NAME_LEN)).decode('utf-8')
+        agent_name_bytes = await recv_all(reader, agent_name_len, MAX_AGENT_NAME_LEN)
+        frame_parts.append(agent_name_bytes)
+        agent_name = agent_name_bytes.decode('utf-8')
 
         if not encrypted and agent_name not in PLAINTEXT_AGENTS:
             PLAINTEXT_AGENTS.add(agent_name)
@@ -1396,8 +1443,11 @@ async def handle_client(reader, writer, encrypted: bool = True):
                   f"accepting this once the fleet has moved.", flush=True)
 
         raw_ip_len = await recv_all(reader, 4)
+        frame_parts.append(raw_ip_len)
         (ip_len,) = struct.unpack('!I', raw_ip_len)
-        claimed_ip = (await recv_all(reader, ip_len, MAX_IP_LEN)).decode('utf-8')
+        claimed_ip_bytes = await recv_all(reader, ip_len, MAX_IP_LEN)
+        frame_parts.append(claimed_ip_bytes)
+        claimed_ip = claimed_ip_bytes.decode('utf-8')
 
         # What we observed beats what we were told.
         #
@@ -1412,23 +1462,42 @@ async def handle_client(reader, writer, encrypted: bool = True):
         public_ip = observed_peer_ip(writer) or claimed_ip
 
         raw_os_len = await recv_all(reader, 4)
+        frame_parts.append(raw_os_len)
         (os_len,) = struct.unpack('!I', raw_os_len)
-        os_info = (await recv_all(reader, os_len, MAX_OS_INFO_LEN)).decode('utf-8')
+        os_bytes = await recv_all(reader, os_len, MAX_OS_INFO_LEN)
+        frame_parts.append(os_bytes)
+        os_info = os_bytes.decode('utf-8')
 
         raw_fname_len = await recv_all(reader, 4)
+        frame_parts.append(raw_fname_len)
         (fname_len,) = struct.unpack('!I', raw_fname_len)
-        fname = (await recv_all(reader, fname_len, MAX_FILENAME_LEN)).decode('utf-8')
+        fname_bytes = await recv_all(reader, fname_len, MAX_FILENAME_LEN)
+        frame_parts.append(fname_bytes)
+        fname = fname_bytes.decode('utf-8')
 
         raw_fsize = await recv_all(reader, 8)
+        frame_parts.append(raw_fsize)
         (fsize,) = struct.unpack('!Q', raw_fsize)
 
         data_bytes = await recv_all(reader, fsize, MAX_BATCH_SIZE)
+        frame_parts.append(data_bytes)
+
+        # Read HMAC (32 bytes for SHA256)
+        received_hmac = await recv_all(reader, HMAC_LEN)
+
+        # Verify HMAC
+        frame = b''.join(frame_parts)
+        if not _verify_hmac(agent_name, frame, received_hmac):
+            print(f"[!] HMAC verification failed for {agent_name}@{public_ip}", flush=True)
+            await _send_receipt(writer, {"stored": 0, "error": "HMAC verification failed"})
+            return
+
         try:
             data = json.loads(data_bytes.decode('utf-8'))
         except Exception as e:
             if debug:
                 print(f"[ERROR] JSON decode failed from {agent_name}@{public_ip}: {e}")
-                return
+            return
 
         receipt = await insert_data(agent_name, fname.replace(".json", ""), data,
                                     public_ip, os_info, reported_ip=claimed_ip)

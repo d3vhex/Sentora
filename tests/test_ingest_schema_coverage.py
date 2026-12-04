@@ -226,9 +226,11 @@ def test_a_rejected_row_does_not_keep_its_fingerprint():
     held against a table that did not exist.
     """
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
+    # The sync logic moved to _insert_data_sync; the async insert_data
+    # now just calls it via asyncio.to_thread.
     fn = next(n for n in tree.body
               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-              and n.name == "insert_data")
+              and n.name == "_insert_data_sync")
 
     # The per-row handler, found by the statement only it contains.
     #
