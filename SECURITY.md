@@ -18,7 +18,7 @@ Please do not file public GitHub issues for security problems.
 Use one of the following instead:
 
 1. GitHub Private Vulnerability Reporting (preferred):
-   <https://github.com/0giv/Sentora-Community-Edition/security/advisories/new>
+   <https://github.com/d3vhex/Sentora/security/advisories/new>
 2. Open an issue tagged `security-contact` asking for a private channel.
    Do not include exploit details in that issue.
 

@@ -5,8 +5,8 @@ want to know before opening an issue or a pull request.
 
 ## Quick links
 
-- [Report a bug](https://github.com/0giv/Sentora-Community-Edition/issues/new?template=bug_report.yml)
-- [Request a feature](https://github.com/0giv/Sentora-Community-Edition/issues/new?template=feature_request.yml)
+- [Report a bug](https://github.com/d3vhex/Sentora/issues/new?template=bug_report.yml)
+- [Request a feature](https://github.com/d3vhex/Sentora/issues/new?template=feature_request.yml)
 - [Architecture deep dive](docs/Sentora_Architecture.md)
 - [Development setup](#development-setup)
 
@@ -65,8 +65,8 @@ on-the-wire protocol or auth changes.
 ## Development setup
 
 ```bash
-git clone https://github.com/0giv/Sentora-Community-Edition.git
-cd Sentora-Community-Edition
+git clone https://github.com/d3vhex/Sentora.git
+cd Sentora
 cp .env.example .env
 # Edit .env. Set DB_PASSWORD and OPENSEARCH_PASSWORD at minimum.
 

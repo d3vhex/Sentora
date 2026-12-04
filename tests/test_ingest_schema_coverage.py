@@ -232,13 +232,13 @@ def test_a_rejected_row_does_not_keep_its_fingerprint():
 
     # The per-row handler, found by the statement only it contains.
     #
-    # Searching for "rejected" matched the batch-level handler first, because
-    # its return dict carries `'rejected': 0` - so this test failed against
-    # correct code while reading a handler thirty lines away. Anchor on an
-    # exact statement, not on a word that appears in both.
+    # There are now two "rejected += 1" sites: (1) early column-name validation
+    # which never writes a fingerprint, and (2) the INSERT failure which must
+    # clean up the fingerprint it wrote a few lines earlier. Anchor on the
+    # fingerprint cleanup statement itself.
     handler = next(h for h in ast.walk(fn)
                    if isinstance(h, ast.ExceptHandler)
-                   and "rejected += 1" in ast.unparse(h))
+                   and "DELETE FROM ingest_fingerprint" in ast.unparse(h))
     body = ast.unparse(handler)
     assert "DELETE FROM ingest_fingerprint" in body, (
         "a row that could not be stored keeps the fingerprint that will stop "

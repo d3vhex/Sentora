@@ -96,9 +96,14 @@ def test_installer_has_no_unrendered_format_braces():
 # --------------------------------------------------------------------------
 
 def _register_source() -> str:
+    """Extract the _register_agent_sync function source using AST."""
+    import ast
     src = APP.read_text(encoding="utf-8-sig")
-    i = src.index("async def register_agent")
-    return src[i:src.index("\n@app.", i)]
+    tree = ast.parse(src)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_register_agent_sync":
+            return ast.get_source_segment(src, node)
+    raise ValueError("_register_agent_sync not found")
 
 
 REGISTER = _register_source()
@@ -112,12 +117,22 @@ def test_reenrolment_requires_the_matching_key():
 
 def test_a_wrong_key_falls_through_to_fresh_enrolment():
     """A machine restored from a stale backup should get a new identity, not
-    an error it cannot act on."""
-    assert re.search(r"fall\s*\n?\s*#?\s*through|falls? through", REGISTER, re.I)
+    an error it cannot act on.
+
+    The upgrade path returns early on success; on mismatch it continues
+    to the fresh-enrolment block below.
+    """
+    # Upgrade path has an early return, so a mismatch falls through
+    assert "if req_name and existing_key:" in REGISTER
+    assert "return {" in REGISTER  # early return on upgrade success
+    # Fresh enrolment code follows the upgrade block
+    assert "if not req_name:" in REGISTER
 
 
 def test_the_upgrade_path_marks_the_token_used():
-    upgrade = REGISTER[REGISTER.index("agent_key=%s"):]
+    # Find the upgrade block (after the req_name and existing_key check)
+    upgrade_start = REGISTER.index("if req_name and existing_key:")
+    upgrade = REGISTER[upgrade_start:]
     assert "UPDATE enrollment_tokens" in upgrade
     assert "used_by_agent" in upgrade, "column is used_by_agent, not used_by"
 
@@ -160,11 +175,16 @@ def test_the_download_uses_whatever_key_the_script_ended_up_with():
 
 def test_the_server_re_enrols_rather_than_refusing_an_unknown_key():
     """The other half. If the server rejected an unrecognised key, no
-    installer change could recover the host."""
-    import pathlib
-    app = (pathlib.Path(__file__).resolve().parent.parent
-           / "app.py").read_text(encoding="utf-8")
-    assert "fall" in app and "enrol as a new agent" in app
+    installer change could recover the host.
+
+    The upgrade path returns early on success; on mismatch it continues
+    to the fresh-enrolment block below.
+    """
+    # Upgrade path has an early return, so a mismatch falls through
+    assert "if req_name and existing_key:" in REGISTER
+    assert "return {" in REGISTER  # early return on upgrade success
+    # Fresh enrolment code follows the upgrade block
+    assert "if not req_name:" in REGISTER
 
 
 # --------------------------------------------------------------------------

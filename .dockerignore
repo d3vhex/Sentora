@@ -26,6 +26,10 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+Sentora/.venv-build/
+Sentora/build/
+Sentora/dist/
+Sentora/*.spec
 
 # Local model weights — gigabytes, and re-pulled by ollama-init
 ollama/

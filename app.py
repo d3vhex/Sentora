@@ -147,7 +147,7 @@ if SESSION_COOKIE_SAMESITE not in ("Lax", "Strict", "None"):
     print(f"[!] Invalid SESSION_COOKIE_SAMESITE={SESSION_COOKIE_SAMESITE!r}; falling back to 'Lax'.")
     SESSION_COOKIE_SAMESITE = "Lax"
 
-AGENT_SHARED_SECRET = os.getenv("AGENT_SHARED_SECRET", "") or os.getenv("AGENT_SHARED_SECRET", "")
+AGENT_SHARED_SECRET = os.getenv("AGENT_SHARED_SECRET", "") or os.getenv("AGENT_MASTER_SECRET", "")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434/api")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
@@ -408,6 +408,235 @@ async def download_ca(request):
         filename="rootCA.crt")
 
 
+def _check_agent_key_sync(agent_key: str) -> bool:
+    """Check if an agent key is valid (non-revoked). Sync, for to_thread."""
+    if not agent_key:
+        return False
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT 1 FROM agent_identities WHERE agent_key=%s AND revoked_at IS NULL",
+                    (agent_key,)
+                )
+                return cur.fetchone() is not None
+            finally:
+                cur.close()
+    except Exception:
+        return False
+
+
+def _get_agent_name_by_key_sync(agent_key: str) -> str | None:
+    """Look up agent_name by key, filtering revoked. Sync, for to_thread."""
+    if not agent_key:
+        return None
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor(dictionary=True)
+            try:
+                cur.execute(
+                    "SELECT agent_name FROM agent_identities "
+                    "WHERE agent_key=%s AND revoked_at IS NULL",
+                    (agent_key,)
+                )
+                row = cur.fetchone()
+                return row["agent_name"] if row else None
+            finally:
+                cur.close()
+    except Exception:
+        return None
+
+
+def _list_enrollments_sync() -> list[dict]:
+    """List enrollment tokens. Sync, for to_thread."""
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor(dictionary=True)
+            try:
+                cur.execute(
+                    """SELECT id, token, created_by_username, hostname_hint, note,
+                              created_at, expires_at, used_at, used_by_agent, used_from_ip
+                         FROM enrollment_tokens
+                         ORDER BY created_at DESC LIMIT 100"""
+                )
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+        for r in rows:
+            for k, v in list(r.items()):
+                if isinstance(v, datetime):
+                    r[k] = v.strftime("%Y-%m-%d %H:%M:%S")
+            if r.get("token"):
+                r["token_preview"] = r["token"][:8] + "…" + r["token"][-4:]
+                del r["token"]
+        return rows
+    except Exception as e:
+        raise RuntimeError(f"Failed to list enrollments: {e}")
+
+
+def _revoke_enrollment_sync(token_id: int) -> tuple[bool, int | None]:
+    """Revoke an enrollment token. Returns (success, affected_count). Sync, for to_thread."""
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("DELETE FROM enrollment_tokens WHERE id=%s AND used_at IS NULL", (token_id,))
+                conn.commit()
+                affected = cur.rowcount
+            finally:
+                cur.close()
+        return affected > 0, affected
+    except Exception as e:
+        raise RuntimeError(f"Failed to revoke enrollment: {e}")
+
+
+def _create_enrollment_token_sync(
+    user_id: int,
+    username: str | None,
+    hostname_hint: str | None,
+    note: str | None,
+    ttl_hours: int,
+) -> dict:
+    """Create an enrollment token. Sync, for to_thread. Returns result dict."""
+    from datetime import datetime, timedelta as _td
+    import secrets
+    
+    token = secrets.token_hex(32)
+    expires_at = datetime.now().replace(microsecond=0) + _td(hours=ttl_hours)
+    
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    """INSERT INTO enrollment_tokens
+                       (token, created_by_user_id, created_by_username, hostname_hint, note, expires_at)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (token, user_id, username, hostname_hint, note, expires_at)
+                )
+                conn.commit()
+            finally:
+                cur.close()
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to create token: {e}"}
+    
+    return {
+        "status": "success",
+        "token": token,
+        "expires_at": expires_at.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _register_agent_sync(
+    token: str,
+    client_ip: str,
+    hostname: str | None,
+    os_type: str | None,
+    req_name: str | None,
+    existing_key: str | None,
+    request_scheme: str,
+    request_host: str,
+) -> dict:
+    """Register agent from enrollment token. Sync, for to_thread. Returns result dict.
+    
+    Result dict can contain:
+    - status: "success" or "error"
+    - For error: message, code, and optionally "token_reused": True with row data
+    - For success: agent_name, agent_key, server_url, server_ip, optionally "upgraded": True
+    """
+    from datetime import datetime
+    import re
+    import secrets
+    
+    try:
+        with sync_mysql_conn("userdb") as conn:
+            cur = conn.cursor(dictionary=True)
+            try:
+                cur.execute(
+                    """SELECT id, expires_at, used_at FROM enrollment_tokens
+                       WHERE token=%s FOR UPDATE""",
+                    (token,)
+                )
+                row = cur.fetchone()
+                if not row:
+                    return {"status": "error", "message": "Token not recognized", "code": 404}
+                if row["used_at"] is not None:
+                    return {"status": "error", "message": "Token already used", "code": 409, "token_reused": True, "used_at": row["used_at"]}
+                if row["expires_at"] and row["expires_at"] < datetime.now():
+                    return {"status": "error", "message": "Token expired", "code": 410}
+
+                # Re-enrolment of a known agent
+                if req_name and existing_key:
+                    cur.execute(
+                        "SELECT agent_name FROM agent_identities "
+                        "WHERE agent_name=%s AND agent_key=%s",
+                        (req_name, existing_key),
+                    )
+                    if cur.fetchone():
+                        cur.execute(
+                            """UPDATE enrollment_tokens
+                               SET used_at=NOW(), used_by_agent=%s, used_from_ip=%s
+                               WHERE id=%s""",
+                            (req_name, client_ip, row["id"]),
+                        )
+                        conn.commit()
+                        proto = "https" if request_scheme == "https" else "http"
+                        return {
+                            "status": "success",
+                            "agent_name": req_name,
+                            "agent_key": existing_key,
+                            "server_url": f"{proto}://{request_host}",
+                            "server_ip": request_host.split(":")[0],
+                            "upgraded": True,
+                        }
+
+                if not req_name:
+                    base = hostname or f"Agent-{token[:8]}"
+                    req_name = re.sub(r"[^A-Za-z0-9_.-]", "-", base)[:128] or f"Agent-{token[:8]}"
+
+                final_name = req_name
+                suffix = 1
+                while True:
+                    cur.execute("SELECT 1 FROM agent_identities WHERE agent_name=%s", (final_name,))
+                    if not cur.fetchone():
+                        break
+                    suffix += 1
+                    final_name = f"{req_name}-{suffix}"[:128]
+                    if suffix > 500:
+                        return {"status": "error", "message": "Could not allocate agent name", "code": 500}
+
+                agent_key = secrets.token_hex(32)
+                cur.execute(
+                    """INSERT INTO agent_identities
+                       (agent_name, agent_key, os_type, hostname, enrolled_from_ip, enrolled_via_token)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (final_name, agent_key, os_type, hostname, client_ip, token)
+                )
+                cur.execute(
+                    """UPDATE enrollment_tokens
+                       SET used_at=NOW(), used_by_agent=%s, used_from_ip=%s
+                       WHERE id=%s""",
+                    (final_name, client_ip, row["id"])
+                )
+                conn.commit()
+            finally:
+                cur.close()
+    except mysql.connector.IntegrityError as e:
+        return {"status": "error", "message": f"Identity conflict: {e}", "code": 409}
+    except Exception as e:
+        return {"status": "error", "message": str(e), "code": 500}
+
+    proto = "https" if request_scheme == "https" else "http"
+    return {
+        "status": "success",
+        "agent_name": final_name,
+        "agent_key": agent_key,
+        "server_url": f"{proto}://{request_host}",
+        "server_ip": request_host.split(":")[0],
+    }
+
+
 @app.get("/api/agent/download/<os_type>")
 async def download_agent(request, os_type):
     user_id = current_user_id(request)
@@ -420,20 +649,7 @@ async def download_agent(request, os_type):
     elif provided_key == AGENT_SHARED_SECRET:
         is_authed = True
     elif agent_key:
-        try:
-            with sync_mysql_conn("userdb") as conn:
-                cur = conn.cursor()
-                try:
-                    cur.execute(
-                        "SELECT 1 FROM agent_identities WHERE agent_key=%s AND revoked_at IS NULL",
-                        (agent_key,)
-                    )
-                    if cur.fetchone():
-                        is_authed = True
-                finally:
-                    cur.close()
-        except Exception:
-            pass
+        is_authed = await asyncio.to_thread(_check_agent_key_sync, agent_key)
 
     if not is_authed:
         return sanic_json({"status": "error", "message": "Unauthorized"}, status=403)
@@ -623,23 +839,22 @@ def _client_ip(request) -> str:
     """
     return login_guard.client_ip(request)
 
-async def _validate_agent_auth(request) -> str | None:
-    """Return agent_name if X-Agent-Key matches a non-revoked identity, else None.
-    Also accepts the global AGENT_SHARED_SECRET for backward compat (returns '*')."""
-    key = request.headers.get("X-Agent-Key") or request.args.get("agent_key")
+def _validate_agent_auth_sync_with_fallback(key: str) -> str | None:
+    """Resolve an agent from its key, including fleet-wide secret fallback.
+
+    This is the sync version used by async handlers via asyncio.to_thread.
+    Returns agent_name, "*" for fleet secret, or None.
+    """
     if not key:
-        legacy = request.headers.get("X-Agent-Key") or request.args.get("key")
-        if legacy and legacy == AGENT_SHARED_SECRET:
-            return "*"
         return None
     try:
         with sync_mysql_conn("userdb") as conn:
             cur = conn.cursor()
             try:
                 cur.execute(
-                    "SELECT agent_name FROM agent_identities WHERE agent_key=%s AND revoked_at IS NULL",
-                    (key,)
-                )
+                    "SELECT agent_name FROM agent_identities "
+                    "WHERE agent_key=%s AND revoked_at IS NULL",
+                    (key,))
                 row = cur.fetchone()
                 if row:
                     return row[0]
@@ -650,6 +865,18 @@ async def _validate_agent_auth(request) -> str | None:
     if key == AGENT_SHARED_SECRET:
         return "*"
     return None
+
+
+async def _validate_agent_auth(request) -> str | None:
+    """Return agent_name if X-Agent-Key matches a non-revoked identity, else None.
+    Also accepts the global AGENT_SHARED_SECRET for backward compat (returns '*')."""
+    key = request.headers.get("X-Agent-Key") or request.args.get("agent_key")
+    if not key:
+        legacy = request.headers.get("X-Agent-Key") or request.args.get("key")
+        if legacy and legacy == AGENT_SHARED_SECRET:
+            return "*"
+        return None
+    return await asyncio.to_thread(_validate_agent_auth_sync_with_fallback, key)
 
 async def _require_agent(request, agent: str):
     """Authorise an agent-facing call, returning an error response or None.
@@ -699,8 +926,8 @@ async def enroll_agent(request):
         return sanic_json({"status": "error", "message": "Unauthorized"}, status=403)
 
     body = request.json or {}
-    hostname_hint = (body.get("hostname_hint") or "").strip()[:255]
-    note = (body.get("note") or "").strip()[:500]
+    hostname_hint = (body.get("hostname_hint") or "").strip()[:255] or None
+    note = (body.get("note") or "").strip()[:500] or None
     ttl_hours = int(body.get("ttl_hours") or ENROLLMENT_TOKEN_TTL_HOURS)
     ttl_hours = max(1, min(ttl_hours, 24 * 30))
 
@@ -718,26 +945,16 @@ async def enroll_agent(request):
     except Exception:
         pass
 
-    token = _gen_token()
-    expires_at = datetime.now().replace(microsecond=0)
-    from datetime import timedelta as _td
-    expires_at = expires_at + _td(hours=ttl_hours)
+    result = await asyncio.to_thread(
+        _create_enrollment_token_sync,
+        user_id, username, hostname_hint, note, ttl_hours
+    )
 
-    try:
-        with sync_mysql_conn("userdb") as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute(
-                    """INSERT INTO enrollment_tokens
-                       (token, created_by_user_id, created_by_username, hostname_hint, note, expires_at)
-                       VALUES (%s,%s,%s,%s,%s,%s)""",
-                    (token, user_id, username, hostname_hint or None, note or None, expires_at)
-                )
-                conn.commit()
-            finally:
-                cur.close()
-    except Exception as e:
-        return sanic_json({"status": "error", "message": f"Failed to create token: {e}"}, status=500)
+    if result["status"] == "error":
+        return sanic_json({"status": "error", "message": result["message"]}, status=500)
+
+    token = result["token"]
+    expires_at = result["expires_at"]
 
     await audit_log(request, "ENROLL_TOKEN_CREATE", token[:8] + "...",
                     f"ttl={ttl_hours}h hostname_hint={hostname_hint or '-'}")
@@ -809,25 +1026,7 @@ async def list_enrollments(request):
         return sanic_json({"status": "error", "message": "Unauthorized"}, status=403)
 
     try:
-        with sync_mysql_conn("userdb") as conn:
-            cur = conn.cursor(dictionary=True)
-            try:
-                cur.execute(
-                    """SELECT id, token, created_by_username, hostname_hint, note,
-                              created_at, expires_at, used_at, used_by_agent, used_from_ip
-                       FROM enrollment_tokens
-                       ORDER BY created_at DESC LIMIT 100"""
-                )
-                rows = cur.fetchall()
-            finally:
-                cur.close()
-        for r in rows:
-            for k, v in list(r.items()):
-                if isinstance(v, datetime):
-                    r[k] = v.strftime("%Y-%m-%d %H:%M:%S")
-            if r.get("token"):
-                r["token_preview"] = r["token"][:8] + "…" + r["token"][-4:]
-                del r["token"]
+        rows = await asyncio.to_thread(_list_enrollments_sync)
         return sanic_json({"status": "success", "enrollments": rows})
     except Exception as e:
         return sanic_json({"status": "error", "message": str(e)}, status=500)
@@ -838,15 +1037,8 @@ async def revoke_enrollment(request, token_id):
     if not user_id or not await user_has_permission(user_id, "manage_agent"):
         return sanic_json({"status": "error", "message": "Unauthorized"}, status=403)
     try:
-        with sync_mysql_conn("userdb") as conn:
-            cur = conn.cursor()
-            try:
-                cur.execute("DELETE FROM enrollment_tokens WHERE id=%s AND used_at IS NULL", (token_id,))
-                conn.commit()
-                affected = cur.rowcount
-            finally:
-                cur.close()
-        if affected:
+        success, affected = await asyncio.to_thread(_revoke_enrollment_sync, token_id)
+        if success:
             await audit_log(request, "ENROLL_TOKEN_REVOKE", str(token_id), "")
             return sanic_json({"status": "success"})
         return sanic_json({"status": "error", "message": "Token not found or already used"}, status=404)
@@ -866,121 +1058,30 @@ async def register_agent(request):
     hostname = (body.get("hostname") or "").strip()[:255] or None
     os_type = (body.get("os_type") or "").strip()[:32] or None
     req_name = (body.get("agent_name") or "").strip()[:128] or None
-    # An upgrading agent sends the identity it already holds. Possession of
-    # the key is the proof, so this cannot be used to claim someone else's
-    # name; without a matching key the request falls through to a normal
-    # fresh enrolment below.
     existing_key = (body.get("agent_key") or "").strip()[:128] or None
 
     if req_name and not re.match(r"^[A-Za-z0-9_.-]{1,128}$", req_name):
         return sanic_json({"status": "error", "message": "Invalid agent_name"}, status=400)
 
-    try:
-        with sync_mysql_conn("userdb") as conn:
-            cur = conn.cursor(dictionary=True)
-            try:
-                cur.execute(
-                    """SELECT id, expires_at, used_at FROM enrollment_tokens
-                       WHERE token=%s FOR UPDATE""",
-                    (token,)
-                )
-                row = cur.fetchone()
-                if not row:
-                    return sanic_json({"status": "error", "message": "Token not recognized"}, status=404)
-                if row["used_at"] is not None:
-                    # A one-time credential presented a second time. The
-                    # ordinary cause is an installer re-run, and the one that
-                    # matters is a token that leaked - they are the same
-                    # request, so this is recorded rather than judged.
-                    await _platform_event(
-                        "ENROLMENT_TOKEN_REUSED", subject=token[:8] + "...",
-                        source_ip=_client_ip(request),
-                        detail=f"first used at {row['used_at']}")
-                    return sanic_json({"status": "error", "message": "Token already used"}, status=409)
-                if row["expires_at"] and row["expires_at"] < datetime.now():
-                    return sanic_json({"status": "error", "message": "Token expired"}, status=410)
+    result = await asyncio.to_thread(
+        _register_agent_sync,
+        token, client_ip, hostname, os_type, req_name, existing_key,
+        request.scheme, request.host
+    )
 
-                # Re-enrolment of a known agent: the installer took the
-                # upgrade path and is closing out the token it was given.
-                # Without this the token stayed unused forever and the
-                # Deploy page reported "waiting" after a deployment that had
-                # in fact succeeded - the UI contradicting reality.
-                if req_name and existing_key:
-                    cur.execute(
-                        "SELECT agent_name FROM agent_identities "
-                        "WHERE agent_name=%s AND agent_key=%s",
-                        (req_name, existing_key),
-                    )
-                    if cur.fetchone():
-                        cur.execute(
-                            """UPDATE enrollment_tokens
-                               SET used_at=NOW(), used_by_agent=%s, used_from_ip=%s
-                               WHERE id=%s""",
-                            (req_name, client_ip, row["id"]),
-                        )
-                        conn.commit()
-                        await audit_log(request, "AGENT_UPGRADE", req_name,
-                                        f"existing identity kept, from {client_ip}")
-                        proto = "https" if request.scheme == "https" else "http"
-                        return sanic_json({
-                            "status": "success",
-                            "agent_name": req_name,
-                            "agent_key": existing_key,
-                            "server_url": f"{proto}://{request.host}",
-                            "server_ip": request.host.split(":")[0],
-                            "upgraded": True,
-                        })
-                    # Key did not match. Not an error worth failing on - fall
-                    # through and enrol as a new agent, which is what a
-                    # machine restored from a stale backup should get.
+    if result["status"] == "error":
+        if result.get("token_reused"):
+            await _platform_event(
+                "ENROLMENT_TOKEN_REUSED", subject=token[:8] + "...",
+                source_ip=_client_ip(request),
+                detail=f"first used at {result['used_at']}")
+        return sanic_json({"status": "error", "message": result["message"]}, status=result.get("code", 500))
 
-                if not req_name:
-                    base = hostname or f"Agent-{token[:8]}"
-                    req_name = re.sub(r"[^A-Za-z0-9_.-]", "-", base)[:128] or f"Agent-{token[:8]}"
+    if result.get("upgraded"):
+        await audit_log(request, "AGENT_UPGRADE", result["agent_name"],
+                        f"existing identity kept, from {client_ip}")
 
-                final_name = req_name
-                suffix = 1
-                while True:
-                    cur.execute("SELECT 1 FROM agent_identities WHERE agent_name=%s", (final_name,))
-                    if not cur.fetchone():
-                        break
-                    suffix += 1
-                    final_name = f"{req_name}-{suffix}"[:128]
-                    if suffix > 500:
-                        return sanic_json({"status": "error", "message": "Could not allocate agent name"}, status=500)
-
-                agent_key = _gen_token()
-                cur.execute(
-                    """INSERT INTO agent_identities
-                       (agent_name, agent_key, os_type, hostname, enrolled_from_ip, enrolled_via_token)
-                       VALUES (%s,%s,%s,%s,%s,%s)""",
-                    (final_name, agent_key, os_type, hostname, client_ip, token)
-                )
-                cur.execute(
-                    """UPDATE enrollment_tokens
-                       SET used_at=NOW(), used_by_agent=%s, used_from_ip=%s
-                       WHERE id=%s""",
-                    (final_name, client_ip, row["id"])
-                )
-                conn.commit()
-            finally:
-                cur.close()
-    except mysql.connector.IntegrityError as e:
-        return sanic_json({"status": "error", "message": f"Identity conflict: {e}"}, status=409)
-    except Exception as e:
-        return sanic_json({"status": "error", "message": str(e)}, status=500)
-
-    proto = "https" if request.scheme == "https" else "http"
-    host = request.host
-    server_url = f"{proto}://{host}"
-    server_ip = host.split(":")[0]
-    return sanic_json({
-        "status": "success",
-        "agent_name": final_name,
-        "agent_key": agent_key,
-        "server_url": server_url,
-        "server_ip": server_ip,
-    })
+    return sanic_json(result)
 
 
 @app.get("/api/agents/bootstrap")
@@ -996,17 +1097,8 @@ async def agent_bootstrap(request):
     if not agent_key or len(agent_key) != 64:
         return sanic_json({"ok": False, "error": "missing X-Agent-Key"}, status=401)
 
-    try:
-        with sync_mysql_conn("userdb") as conn:
-            cur = conn.cursor(dictionary=True)
-            try:
-                cur.execute("SELECT agent_name FROM agent_identities WHERE agent_key=%s", (agent_key,))
-                row = cur.fetchone()
-            finally:
-                cur.close()
-    except Exception as e:
-        return sanic_json({"ok": False, "error": f"auth lookup failed: {e}"}, status=500)
-    if not row:
+    agent_name = await asyncio.to_thread(_get_agent_name_by_key_sync, agent_key)
+    if not agent_name:
         return sanic_json({"ok": False, "error": "unknown agent_key"}, status=403)
 
     try:
@@ -1030,10 +1122,16 @@ async def agent_bootstrap(request):
 @app.get("/api/agent/deploy/linux")
 async def deploy_agent_linux(request):
     proto = "https" if request.scheme == "https" else "http"
-    host = request.host
+    host = request.host.split(":")[0]  # Strip port for safety
+    # Validate host is a valid hostname/IP, not something that could inject into shell
+    import re
+    if not re.match(r"^[a-zA-Z0-9.-]+$", host):
+        return sanic_json({"status": "error", "message": "Invalid host"}, status=400)
     token = (request.args.get("token") or "").strip()
+    if not token or len(token) != 64 or not re.match(r"^[a-fA-F0-9]{64}$", token):
+        return sanic_json({"status": "error", "message": "Invalid token format"}, status=400)
     server_url = f"{proto}://{host}"
-    server_ip = host.split(":")[0]
+    server_ip = host
     script = _render_linux_install(server_url, server_ip, token)
     return HTTPResponse(body=script, content_type="text/x-sh")
 
@@ -1041,10 +1139,15 @@ async def deploy_agent_linux(request):
 @app.get("/api/agent/deploy/windows")
 async def deploy_agent_windows(request):
     proto = "https" if request.scheme == "https" else "http"
-    host = request.host
+    host = request.host.split(":")[0]  # Strip port for safety
+    import re
+    if not re.match(r"^[a-zA-Z0-9.-]+$", host):
+        return sanic_json({"status": "error", "message": "Invalid host"}, status=400)
     token = (request.args.get("token") or "").strip()
+    if not token or len(token) != 64 or not re.match(r"^[a-fA-F0-9]{64}$", token):
+        return sanic_json({"status": "error", "message": "Invalid token format"}, status=400)
     server_url = f"{proto}://{host}"
-    server_ip = host.split(":")[0]
+    server_ip = host
     script = _render_windows_install(server_url, server_ip, token)
     return HTTPResponse(body=script, content_type="text/plain")
 

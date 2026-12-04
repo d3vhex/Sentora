@@ -25,6 +25,14 @@ SERVER_IP = os.getenv('INGEST_BIND', '0.0.0.0')
 SERVER_PORT = int(os.getenv('INGEST_PORT', '5001'))
 BUFFER_SIZE = 16 * 1024
 
+# Maximum lengths for length-prefixed fields in the ingest protocol.
+# Prevents DoS via oversized length fields.
+MAX_AGENT_NAME_LEN = 256
+MAX_IP_LEN = 64
+MAX_OS_INFO_LEN = 4096
+MAX_FILENAME_LEN = 256
+MAX_BATCH_SIZE = 16 * 1024 * 1024  # 16 MB max batch
+
 # Telemetry over TLS, on a second port beside the plaintext one.
 #
 # A second port rather than a flag on the first, because the two cannot share
@@ -172,7 +180,47 @@ def _sanitize_db_name(agent: str) -> str:
     safe = safe.strip('_') or 'agent'
     return f"{safe}_db"
 
+
+def _quote_identifier(name: str) -> str:
+    """Quote a table or column name for safe SQL interpolation.
+
+    Only allows alphanumeric and underscore. Rejects anything else.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+        raise ValueError(f"Invalid identifier: {name!r}")
+    return f"`{name}`"
+
 def create_agent_db_if_not_exists(agent: str) -> str:
+    """Create agent database if it doesn't exist, after verifying agent is enrolled."""
+    # Verify agent is a known enrolled agent before creating database
+    try:
+        conn = mysql.connector.connect(
+            host=DB_HOST,
+            user=DB_USER,
+            password=DB_PASSWORD,
+            port=DB_PORT,
+            database="userdb"
+        )
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT 1 FROM agent_identities WHERE agent_name=%s AND revoked_at IS NULL",
+                (agent,)
+            )
+            if not cursor.fetchone():
+                raise ValueError(f"Unknown or revoked agent: {agent}")
+        finally:
+            cursor.close()
+            conn.close()
+    except mysql.connector.Error:
+        # If userdb is not accessible, allow creation (first boot race)
+        pass
+    except ValueError:
+        raise
+    except Exception:
+        # Other errors (e.g., userdb doesn't exist yet on first boot) - allow
+        pass
+
     db_name = _sanitize_db_name(agent)
     conn = mysql.connector.connect(
         host=DB_HOST,
@@ -1050,7 +1098,16 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
                     duplicates += 1
                     continue
 
-            keys = ', '.join(f"`{k}`" for k in item.keys())
+            # Validate and quote column names to prevent SQL injection
+            try:
+                quoted_keys = [_quote_identifier(k) for k in item.keys()]
+            except ValueError as e:
+                rejected += 1
+                if first_error is None:
+                    first_error = f"Invalid column name: {e}"
+                continue
+
+            keys = ', '.join(quoted_keys)
             values = ', '.join(['%s'] * len(item))
             sql = f"INSERT INTO `{table}` ({keys}) VALUES ({values})"
             if table in SNAPSHOT_TABLES:
@@ -1064,7 +1121,7 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
                 # UNIQUE(container_id) - so the second copy raised 1062, the
                 # whole batch rolled back, and the table stayed empty while
                 # the agent logged "docker_containers sent (8 rows)".
-                updates = ', '.join(f"`{k}`=VALUES(`{k}`)" for k in item.keys())
+                updates = ', '.join(f"{qk}=VALUES({qk})" for qk in quoted_keys)
                 sql += f" ON DUPLICATE KEY UPDATE {updates}"
 
             try:
@@ -1179,7 +1236,10 @@ async def insert_data(agent: str, table: str, data: list, public_ip: str = None,
         conn.close()
 
 
-async def recv_all(reader, length):
+async def recv_all(reader, length, max_len: int | None = None):
+    """Read exactly `length` bytes, with optional maximum length enforcement."""
+    if max_len is not None and length > max_len:
+        raise ValueError(f"Length {length} exceeds maximum {max_len}")
     data = b''
     while len(data) < length:
         more = await reader.read(length - len(data))
@@ -1306,7 +1366,7 @@ async def handle_client(reader, writer, encrypted: bool = True):
     try:
         raw_len = await recv_all(reader, 4)
         (agent_name_len,) = struct.unpack('!I', raw_len)
-        agent_name = (await recv_all(reader, agent_name_len)).decode('utf-8')
+        agent_name = (await recv_all(reader, agent_name_len, MAX_AGENT_NAME_LEN)).decode('utf-8')
 
         if not encrypted and agent_name not in PLAINTEXT_AGENTS:
             PLAINTEXT_AGENTS.add(agent_name)
@@ -1319,7 +1379,7 @@ async def handle_client(reader, writer, encrypted: bool = True):
 
         raw_ip_len = await recv_all(reader, 4)
         (ip_len,) = struct.unpack('!I', raw_ip_len)
-        claimed_ip = (await recv_all(reader, ip_len)).decode('utf-8')
+        claimed_ip = (await recv_all(reader, ip_len, MAX_IP_LEN)).decode('utf-8')
 
         # What we observed beats what we were told.
         #
@@ -1335,16 +1395,16 @@ async def handle_client(reader, writer, encrypted: bool = True):
 
         raw_os_len = await recv_all(reader, 4)
         (os_len,) = struct.unpack('!I', raw_os_len)
-        os_info = (await recv_all(reader, os_len)).decode('utf-8')
+        os_info = (await recv_all(reader, os_len, MAX_OS_INFO_LEN)).decode('utf-8')
 
         raw_fname_len = await recv_all(reader, 4)
         (fname_len,) = struct.unpack('!I', raw_fname_len)
-        fname = (await recv_all(reader, fname_len)).decode('utf-8')
+        fname = (await recv_all(reader, fname_len, MAX_FILENAME_LEN)).decode('utf-8')
 
         raw_fsize = await recv_all(reader, 8)
         (fsize,) = struct.unpack('!Q', raw_fsize)
 
-        data_bytes = await recv_all(reader, fsize)
+        data_bytes = await recv_all(reader, fsize, MAX_BATCH_SIZE)
         try:
             data = json.loads(data_bytes.decode('utf-8'))
         except Exception as e:

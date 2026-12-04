@@ -1255,9 +1255,20 @@ def _exec_local_action(task: dict) -> (bool, str):
         except Exception as e:
             return False, str(e)
 
-    if ttype == "restart_service" or ttype == "restart_agent":
+    if ttype == "restart_service":
+        # params should contain {"target": "service_name"} or {"service": "service_name"}
+        service_name = params.get("target") or params.get("service")
+        if not service_name:
+            return False, "restart_service requires a target service name"
+        print(f"[*] SOAR: Restarting service '{service_name}'...")
+        from modules.soar.soar import SOAR
+        soar = SOAR()
+        ok, msg = soar._restart_service(str(service_name))
+        return ok, msg
+
+    if ttype == "restart_agent":
         print("[*] SOAR: Triggering agent restart...")
-        threading.Thread(target=lambda: os.system("python main.py"), daemon=True).start() 
+        threading.Thread(target=cmd_restart, daemon=True).start()
         return True, "Restart initiated"
 
     if ttype == "self_destruct":

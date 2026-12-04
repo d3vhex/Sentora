@@ -3,6 +3,7 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Built with Sanic](https://img.shields.io/badge/built%20with-Sanic-FF7600)](https://sanic.dev/)
+[![CI](https://github.com/d3vhex/Sentora/actions/workflows/ci.yml/badge.svg)](https://github.com/d3vhex/Sentora/actions/workflows/ci.yml)
 
 Self-hosted security stack for small/mid teams that don't have a dedicated
 SOC. Drop an agent on each endpoint, point them at the server, and you get
@@ -686,4 +687,4 @@ ticketing/SIEM forwarders). The core detection capability never gets
 moved behind that wall.
 
 If any of that matters for your deployment,
-[reach out](mailto:oguzhanbayarslan@gmail.com).
+[reach out](mailto:security@d3vhex.com).

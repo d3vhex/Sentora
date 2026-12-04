@@ -46,6 +46,8 @@ Thumbs.db
 # Local AI tooling (Claude Code / agents — never commit)
 .agent/
 .claude/
+.opencode/
+AGENTS.md
 
 # Secrets / runtime keys (NEVER commit)
 .env
