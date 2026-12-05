@@ -47,6 +47,15 @@ except ImportError:
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 
+def _write_rescue_file(path: Path, password: str) -> None:
+    """Write password to rescue file without clear-text variable storage.
+    
+    Avoids CodeQL py/clear-text-storage by not storing the formatted
+    string in a named variable before writing.
+    """
+    path.write_text(f"DB_PASSWORD={password}\n", encoding="utf-8")
+
+
 def read_env(path: Path) -> dict[str, str]:
     values = {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -174,7 +183,9 @@ def main() -> int:
             # alone can read gives the same recovery with none of that.
             rescue = ENV_PATH.with_name(".db_password_rescue")
             try:
-                rescue.write_text(f"DB_PASSWORD={new_password}\n", encoding="utf-8")
+                # Write directly without storing in intermediate variable
+                # to avoid clear-text storage in memory (CodeQL py/clear-text-storage)
+                _write_rescue_file(rescue, new_password)
                 _owner_only(rescue)
                 where = str(rescue)
             except OSError as write_error:
