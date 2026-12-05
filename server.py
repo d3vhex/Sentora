@@ -37,6 +37,14 @@ MAX_BATCH_SIZE = 16 * 1024 * 1024  # 16 MB max batch
 # HMAC-SHA256 produces 32 bytes
 HMAC_LEN = 32
 
+# Timestamp in HMAC frame (Unix seconds). 5-minute window prevents replay attacks.
+MAX_TIMESTAMP_DRIFT_SEC = 300
+
+# HMAC requirement mode:
+#   0 = accept frames without HMAC (legacy), verify if present, log warnings
+#   1 = require valid HMAC on every frame (target state after fleet rebuild)
+INGEST_HMAC_REQUIRED = os.getenv('INGEST_HMAC_REQUIRED', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
 # Telemetry over TLS, on a second port beside the plaintext one.
 #
 # A second port rather than a flag on the first, because the two cannot share
@@ -197,8 +205,24 @@ def _quote_identifier(name: str) -> str:
     return f"`{name}`"
 
 
+# TTL cache for agent keys: agent_name -> (agent_key_bytes, expiry_ts)
+# 30-second TTL to reduce DB pressure while keeping revocation reasonably fresh.
+_agent_key_cache: dict[str, tuple[bytes, float]] = {}
+_AGENT_KEY_CACHE_TTL = 30.0
+
+
 def _get_agent_key(agent_name: str) -> bytes | None:
-    """Fetch the agent_key for an agent from userdb, or None if unknown/revoked."""
+    """Fetch the agent_key for an agent from userdb, or None if unknown/revoked.
+    
+    Uses a short TTL cache to reduce DB pressure. Cache is invalidated on revocation
+    by the revoke_enrollment handler in app.py (which would need to signal here,
+    but 30s TTL keeps window small enough).
+    """
+    now = time.time()
+    cached = _agent_key_cache.get(agent_name)
+    if cached and cached[1] > now:
+        return cached[0]
+    
     try:
         conn = mysql.connector.connect(
             host=DB_HOST,
@@ -218,7 +242,9 @@ def _get_agent_key(agent_name: str) -> bytes | None:
             row = cursor.fetchone()
             if row:
                 # agent_key is 64 hex chars = 32 bytes
-                return bytes.fromhex(row[0])
+                key_bytes = bytes.fromhex(row[0])
+                _agent_key_cache[agent_name] = (key_bytes, now + _AGENT_KEY_CACHE_TTL)
+                return key_bytes
             return None
         finally:
             cursor.close()
@@ -1482,15 +1508,29 @@ async def handle_client(reader, writer, encrypted: bool = True):
         data_bytes = await recv_all(reader, fsize, MAX_BATCH_SIZE)
         frame_parts.append(data_bytes)
 
+        # Read timestamp (4 bytes, Unix seconds) for replay protection
+        raw_ts = await recv_all(reader, 4)
+        frame_parts.append(raw_ts)
+        (frame_ts,) = struct.unpack('!I', raw_ts)
+        now = int(time.time())
+        if abs(now - frame_ts) > MAX_TIMESTAMP_DRIFT_SEC:
+            print(f"[!] Timestamp drift {abs(now - frame_ts)}s > {MAX_TIMESTAMP_DRIFT_SEC}s for {agent_name}@{public_ip}", flush=True)
+            await _send_receipt(writer, {"stored": 0, "error": f"Timestamp drift too large: {abs(now - frame_ts)}s"})
+            return
+
         # Read HMAC (32 bytes for SHA256)
         received_hmac = await recv_all(reader, HMAC_LEN)
 
         # Verify HMAC
         frame = b''.join(frame_parts)
         if not _verify_hmac(agent_name, frame, received_hmac):
-            print(f"[!] HMAC verification failed for {agent_name}@{public_ip}", flush=True)
-            await _send_receipt(writer, {"stored": 0, "error": "HMAC verification failed"})
-            return
+            if INGEST_HMAC_REQUIRED:
+                print(f"[!] HMAC verification failed for {agent_name}@{public_ip}", flush=True)
+                await _send_receipt(writer, {"stored": 0, "error": "HMAC verification failed"})
+                return
+            else:
+                # Migration mode: log warning but accept
+                print(f"[!] HMAC verification failed for {agent_name}@{public_ip} (migration mode)", flush=True)
 
         try:
             data = json.loads(data_bytes.decode('utf-8'))

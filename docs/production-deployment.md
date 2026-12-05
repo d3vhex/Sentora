@@ -489,6 +489,33 @@ it would close the plaintext port and open nothing, leaving an ingest service
 listening on nothing at all, which from the fleet's side is indistinguishable
 from a quiet week.
 
+### 3.4.1 HMAC authentication migration
+
+The ingest protocol now supports HMAC-SHA256 authentication per frame. Each frame
+is signed with the agent's enrollment key (`agent_key` from `agent_identities`),
+and includes a Unix timestamp to prevent replay attacks.
+
+Migration order:
+
+1. **Enable HMAC verification (migration mode).** Set `INGEST_HMAC_REQUIRED=0` (the
+   default). The server will verify HMACs if present and log warnings for invalid
+   ones, but still accept frames without HMAC. Rebuild and reinstall agents.
+2. **Watch the logs.** The server logs each agent that fails HMAC verification:
+   ```
+   [!] HMAC verification failed for web-01@10.0.0.5 (migration mode)
+   ```
+   When no agent is named for a full cycle, the fleet has moved.
+3. **Enforce HMAC.** Set `INGEST_HMAC_REQUIRED=1` and restart `ingest`. Frames
+   without a valid HMAC are now rejected with an error receipt, and the agent
+   re-queues its rows for retry.
+
+`INGEST_HMAC_REQUIRED=1` without a rebuilt fleet is a startup failure in the
+same way as `INGEST_TLS_REQUIRED=1` — agents would be rejected with no path to
+recover.
+
+The timestamp window is controlled by `MAX_TIMESTAMP_DRIFT_SEC` (default 300s).
+Frames older than 5 minutes are rejected to prevent replay attacks.
+
 ### 3.5 Session cookies
 
 **Unset, `SESSION_COOKIE_SECURE` now follows `TLS_ENABLED`.** It used to

@@ -209,11 +209,12 @@ def test_the_agent_says_which_kind_of_success_it_had():
 # The server half
 # --------------------------------------------------------------------------
 
-def _insert_data() -> ast.AsyncFunctionDef:
+def _insert_data() -> ast.FunctionDef:
+    """Return the synchronous insert logic (now in _insert_data_sync)."""
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
     return next(n for n in tree.body
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and n.name == "insert_data")
+                and n.name == "_insert_data_sync")
 
 
 def test_insert_data_reports_what_it_stored():

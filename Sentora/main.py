@@ -766,7 +766,9 @@ def send_table(table: str):
     data_bytes = json.dumps([dict(r) for r in rows], default=str).encode()
     fsize = len(data_bytes)
 
-    # Build frame for HMAC (same as server: agent_name + ip + os_info + fname + fsize + data)
+    # Build frame for HMAC (same as server: agent_name + ip + os_info + fname + fsize + data + timestamp)
+    # Timestamp is packed as 4-byte unsigned int (Unix seconds) to prevent replay attacks
+    timestamp = int(time.time())
     agent_bytes = AGENT_NAME.encode('utf-8')
     ip_bytes = public_ip.encode('utf-8')
     os_bytes = OS_INFO.encode('utf-8')
@@ -777,6 +779,7 @@ def send_table(table: str):
         struct.pack('!I', len(os_bytes)), os_bytes,
         struct.pack('!I', len(fname_bytes)), fname_bytes,
         struct.pack('!Q', len(data_bytes)), data_bytes,
+        struct.pack('!I', timestamp),
     ]
     frame = b''.join(frame_parts)
 

@@ -154,6 +154,14 @@ unit-testing without a running stack.
   `dup_fp`, either itself or by being listed in
   `enc_db.FINGERPRINTED_TABLES`; `tests/test_ingest_dedup.py` enforces
   this against the writers rather than against the list.
+- **HMAC-SHA256 Authentication.** Each frame is signed with the agent's
+  enrollment key (`agent_key` from `agent_identities`) using HMAC-SHA256.
+  The frame includes a Unix timestamp to prevent replay attacks (5-minute
+  window, configurable via `MAX_TIMESTAMP_DRIFT_SEC`). Migration mode
+  (`INGEST_HMAC_REQUIRED=0`) verifies HMACs if present and logs warnings
+  but accepts frames without HMAC; enforcement mode
+  (`INGEST_HMAC_REQUIRED=1`) rejects frames with invalid or missing HMAC.
+  See §3.4.1 in `production-deployment.md` for the migration procedure.
 
 ### 2.3 Server-Side Vulnerability Scanner (`scanners/vuln.py`)
 

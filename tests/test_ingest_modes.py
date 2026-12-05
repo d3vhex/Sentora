@@ -91,7 +91,7 @@ def test_the_snapshot_list_is_not_written_out_twice():
     tree = ast.parse(source)
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-              and n.name == "insert_data")
+              and n.name == "_insert_data_sync")
     code = ast.unparse(fn)
     assert "SNAPSHOT_TABLES" in code
     assert "'network_connections', 'hardware_inventory'" not in code
