@@ -63,7 +63,7 @@ def test_it_is_stamped_once_per_database():
 def test_every_receipt_carries_it():
     """The agent has no other way to hear about a reset. A receipt without it
     is a receipt that cannot report the one thing this exists for."""
-    body = ast.unparse(_function(SERVER, "insert_data"))
+    body = ast.unparse(_function(SERVER, "_insert_data_sync"))
     success = body[body.index("conn.commit()"):]
     success = success[:success.index("except Exception")]
     assert "'epoch'" in success or '"epoch"' in success

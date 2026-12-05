@@ -39,6 +39,9 @@ _PREDICATE = re.compile(r"\b(?:WHERE|AND|OR|SET)\b[^\n]*?=\s*'?\{", re.I)
 def _interpolated_predicates():
     found = []
     for path in sorted(AGENT.rglob("*.py")):
+        # Skip virtual environment and build directories
+        if ".venv-build" in path.parts or "build" in path.parts or "dist" in path.parts:
+            continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
         except SyntaxError:
