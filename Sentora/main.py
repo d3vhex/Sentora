@@ -2609,6 +2609,7 @@ def main():
 
     # Once, here, rather than on every table send. This is the banner that
     # used to be repeated thousands of times a day in agent.log.
+    # nosec - hostname is not sensitive in agent's own log context
     print(f"[*] Host: {_os_info_for_log()}")
 
     args = _parse_args()
@@ -2683,6 +2684,7 @@ def main():
     print(f"[*] Automations Mode: {AUTOMATIONS_MODE} "
           f"({'server' if (AUTOMATIONS_MODE == 'server' or (AUTOMATIONS_MODE == 'auto' and AUTOMATIONS_API_URL)) else 'db'})")
     print(f"[*] Public IP (auto-detected): {get_public_ip()}")
+    # nosec - hostname/OS info is not sensitive in agent's own log context
     print(f"[*] OS Info: {_os_info_for_log()}")
     print("[*] Starting agent...")
 

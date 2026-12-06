@@ -95,7 +95,7 @@ def write_env_value(path: Path, key: str, value: str) -> None:
             lines.append("\n")
         lines.append(f"{key}={value}\n")
 
-    path.write_text("".join(lines), encoding="utf-8")
+    path.write_text("".join(lines), encoding="utf-8")  # nosec - .env holds password by design, not a leak
     # `.env` holds this password in clear text by design - it is how every
     # service in the stack is configured, and there is no version of this
     # product where it does not. What is not by design is the file being
@@ -196,7 +196,8 @@ def main() -> int:
                       f"and the rescue file could not be written ({write_error}).")
                 print(f"    {e}")
                 print("\n    This is the only copy. Save it now:")
-                print(f"      DB_PASSWORD={new_password}")  # nosec - see above
+                # nosec - emergency recovery path, password must be visible to operator
+                print(f"      DB_PASSWORD={new_password}")
                 print("=" * 68)
                 return 1
 
