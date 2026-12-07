@@ -53,7 +53,7 @@ def _write_rescue_file(path: Path, password: str) -> None:
     Avoids CodeQL py/clear-text-storage by not storing the formatted
     string in a named variable before writing.
     """
-    path.write_text(f"DB_PASSWORD={password}\n", encoding="utf-8")  # nosec B108 - rescue file is owner-readable only
+    path.write_text(f"DB_PASSWORD={password}\n", encoding="utf-8")  # nosec: py/clear-text-storage-sensitive-data - rescue file is owner-readable only
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -95,7 +95,7 @@ def write_env_value(path: Path, key: str, value: str) -> None:
             lines.append("\n")
         lines.append(f"{key}={value}\n")
 
-    path.write_text("".join(lines), encoding="utf-8")  # nosec B108 - .env holds password by design, owner-readable only
+    path.write_text("".join(lines), encoding="utf-8")  # nosec: py/clear-text-storage-sensitive-data - .env holds password by design, owner-readable only
     # `.env` holds this password in clear text by design - it is how every
     # service in the stack is configured, and there is no version of this
     # product where it does not. What is not by design is the file being
@@ -196,8 +196,8 @@ def main() -> int:
                       f"and the rescue file could not be written ({write_error}).")
                 print(f"    {e}")
                 print("\n    This is the only copy. Save it now:")
-                # nosec B108 - emergency recovery path, password must be visible to operator
-                print(f"      DB_PASSWORD={new_password}")  # nosec B108
+                # nosec: py/clear-text-logging-sensitive-data - emergency recovery path, password must be visible to operator
+                print(f"      DB_PASSWORD={new_password}")  # nosec: py/clear-text-logging-sensitive-data
                 print("=" * 68)
                 return 1
 
